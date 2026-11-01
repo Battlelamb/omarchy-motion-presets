@@ -43,6 +43,83 @@ class BackendTests(unittest.TestCase):
         import json
         return json.loads((self.home / 'compositor.json').read_text())
 
+    def test_restore_alias_restores_receipt_not_selected_row(self):
+        row = backend.load_rows()[0]
+        code, result = self.cli('action', '--id', row['id'], '--verb', 'apply', '--apply')
+        self.assertEqual(code, 0, result)
+        self.assertNotEqual(self.values(), self.original)
+        code, result = self.cli('action', '--id', 'restore:last', '--verb', 'restore', '--apply')
+        self.assertEqual(code, 0, result)
+        self.assertTrue(result['ok'])
+        self.assertEqual(self.values(), self.original)
+        self.assertFalse(list((self.home / 'state').rglob('transaction.json')))
+
+    def test_restore_alias_without_receipt_cannot_claim_success(self):
+        code, result = self.cli('action', '--id', 'restore:last', '--verb', 'restore', '--apply')
+        self.assertNotEqual(code, 0)
+        self.assertIn('No snapshot', result['message'])
+        self.assertEqual(self.values(), self.original)
+        self.assertFalse((self.home / 'eval-count').exists())
+
+    def test_restore_alias_is_exact_explicit_restore_only(self):
+        for ident, verb, apply in [('restore:last', 'apply', True), ('restore:last', 'confirm', True),
+                                   ('restore:last ', 'restore', True), ('restore:LAST', 'restore', True),
+                                   ('restore:last', 'restore', False)]:
+            args = ['action', '--id', ident, '--verb', verb] + (['--apply'] if apply else [])
+            code, result = self.cli(*args)
+            self.assertNotEqual(code, 0)
+            self.assertFalse(result['ok'])
+        self.assertFalse((self.home / 'calls.jsonl').exists())
+        self.assertFalse((self.home / 'state').exists())
+        self.assertEqual(self.values(), self.original)
+
+    def test_restore_alias_preserves_external_edit_and_receipt(self):
+        import json
+        row = backend.load_rows()[0]
+        self.assertEqual(self.cli('action', '--id', row['id'], '--verb', 'apply', '--apply')[0], 0)
+        path = next((self.home / 'state').rglob('transaction.json'))
+        receipt = path.read_bytes()
+        count = (self.home / 'eval-count').read_bytes()
+        edited = self.values()
+        key = next(iter(row['settings']))
+        value = edited[key]
+        edited[key] = not value if type(value) is bool else (99 if type(value) is int else ([99]*4 if type(value) is list else '/external.frag'))
+        (self.home / 'compositor.json').write_text(json.dumps(edited))
+        code, result = self.cli('action', '--id', 'restore:last', '--verb', 'restore', '--apply')
+        self.assertNotEqual(code, 0)
+        self.assertIn('conflict', result['message'].lower())
+        self.assertEqual(self.values(), edited)
+        self.assertEqual(path.read_bytes(), receipt)
+        self.assertEqual((self.home / 'eval-count').read_bytes(), count)
+
+    def test_restore_alias_requires_valid_bounded_session_receipt(self):
+        import copy, json
+        row = backend.load_rows()[0]
+        self.assertEqual(self.cli('action', '--id', row['id'], '--verb', 'apply', '--apply')[0], 0)
+        path = next((self.home / 'state').rglob('transaction.json'))
+        good = json.loads(path.read_text())
+        invalid = []
+        missing_id = dict(good); del missing_id['id']; invalid.append(missing_id)
+        invalid.extend([dict(good, id=[]), dict(good, instance='foreign_session'), dict(good, phase='bad')])
+        bad_values = copy.deepcopy(good); bad_values['before']['exec'] = 'bad'; invalid.append(bad_values)
+        contents = [json.dumps(record).encode() for record in invalid] + [b' ' * 65537]
+        before, count = self.values(), (self.home / 'eval-count').read_bytes()
+        for content in contents:
+            with self.subTest(receipt=content[:80]):
+                path.write_bytes(content)
+                code, result = self.cli('action', '--id', 'restore:last', '--verb', 'restore', '--apply')
+                self.assertNotEqual(code, 0)
+                self.assertFalse(result['ok'])
+                self.assertEqual(path.read_bytes(), content)
+                self.assertEqual(self.values(), before)
+                self.assertEqual((self.home / 'eval-count').read_bytes(), count)
+        path.write_text(json.dumps(good))
+        moved = self.home / 'owned-receipt.json'; path.rename(moved); path.symlink_to(moved)
+        code, result = self.cli('action', '--id', 'restore:last', '--verb', 'restore', '--apply')
+        self.assertNotEqual(code, 0)
+        self.assertEqual(json.loads(moved.read_text()), good)
+        self.assertEqual(self.values(), before)
+
     def test_explicit_apply_then_restore_actual_values(self):
         row = backend.load_rows()[0]
         code, result = self.cli('action', '--id', row['id'], '--verb', 'apply', '--apply')
@@ -275,6 +352,88 @@ class BackendTests(unittest.TestCase):
                 backend.action(backend.load_rows()[0]['id'], 'apply')
         self.assertEqual(self.values(), self.original)
         self.assertFalse(list((self.home / 'state').rglob('transaction.json')))
+
+    def test_active_publication_lost_compensation_ack_remains_restorable(self):
+        import json, os
+        from unittest.mock import patch
+        for after_replace in [False, True]:
+            for prior in [False, True]:
+                with self.subTest(after_replace=after_replace, prior=prior):
+                    self.setUp()  # Each fault scenario owns a fresh fake HOME.
+                    if prior:
+                        self.assertEqual(self.cli('action', '--id', 'wraparound', '--verb', 'apply', '--apply')[0], 0)
+                    previous = {k: self.values()[k] for k in backend.SCHEMA}
+                    real_save, real_write = backend.save, backend.write_value
+                    compensating, intents = [False], []
+                    def save(directory, record):
+                        if record['phase'] == 'active' and not compensating[0]:
+                            compensating[0] = True
+                            if after_replace:
+                                real_save(directory, record)
+                            raise OSError('active publication failed')
+                        return real_save(directory, record)
+                    def write(key, value, expected):
+                        if compensating[0]:
+                            intents.append(json.loads(next((self.home / 'state').rglob('transaction.json')).read_text()))
+                        result = real_write(key, value, expected)
+                        if compensating[0]:
+                            raise ValueError('compensation applied but acknowledgment lost')
+                        return result
+                    with patch.dict(os.environ, self.env, clear=True), patch.object(backend, 'save', save), patch.object(backend, 'write_value', write):
+                        with self.assertRaisesRegex(ValueError, 'retained'):
+                            backend.action('reduced', 'apply')
+                    self.assertEqual(len(intents), 1)
+                    self.assertEqual(intents[0]['phase'], 'pending')
+                    self.assertEqual(intents[0]['previous'], previous)
+                    path = next((self.home / 'state').rglob('transaction.json'))
+                    record = json.loads(path.read_text())
+                    self.assertEqual(record['phase'], 'pending')
+                    self.assertEqual(record['previous'], previous)
+                    self.assertEqual(record['before'], {k: self.original[k] for k in backend.SCHEMA})
+                    self.assertEqual({k: self.values()[k] for k in backend.SCHEMA}, previous)
+                    # An unrelated owned field is neither the previous nor the planned value.
+                    owned = self.values()
+                    edited = dict(owned, **{'animations.workspace_wraparound': not owned['animations.workspace_wraparound']})
+                    (self.home / 'compositor.json').write_text(json.dumps(edited))
+                    receipt, count = path.read_bytes(), (self.home / 'eval-count').read_bytes()
+                    code, result = self.cli('action', '--id', 'restore:last', '--verb', 'restore', '--apply')
+                    self.assertNotEqual(code, 0)
+                    self.assertIn('conflict', result['message'].lower())
+                    self.assertEqual(self.values(), edited)
+                    self.assertEqual(path.read_bytes(), receipt)
+                    self.assertEqual((self.home / 'eval-count').read_bytes(), count)
+                    (self.home / 'compositor.json').write_text(json.dumps(owned))
+                    code, result = self.cli('action', '--id', 'restore:last', '--verb', 'restore', '--apply')
+                    self.assertEqual(code, 0, result)
+                    self.assertEqual(self.values(), self.original)
+                    self.assertFalse(path.exists())
+
+    def test_failed_compensation_intent_save_prevents_compensating_setters(self):
+        import json, os
+        from unittest.mock import patch
+        real_save, real_write = backend.save, backend.write_value
+        failed, writes = [False], []
+        def save(directory, record):
+            if record['phase'] == 'active':
+                real_save(directory, record)
+                failed[0] = True
+                raise OSError('active publication replaced then failed')
+            if failed[0]:
+                raise OSError('cannot persist compensation intent')
+            return real_save(directory, record)
+        def write(key, value, expected):
+            writes.append((key, value))
+            return real_write(key, value, expected)
+        with patch.dict(os.environ, self.env, clear=True), patch.object(backend, 'save', save), patch.object(backend, 'write_value', write):
+            with self.assertRaisesRegex(ValueError, 'retained'):
+                backend.action('reduced', 'apply')
+        self.assertEqual(writes, [('animations.enabled', False)])
+        path = next((self.home / 'state').rglob('transaction.json'))
+        record = json.loads(path.read_text())
+        self.assertEqual(record['phase'], 'active')
+        self.assertEqual({k: self.values()[k] for k in backend.SCHEMA}, record['expected'])
+        self.assertEqual(self.cli('action', '--id', 'restore:last', '--verb', 'restore', '--apply')[0], 0)
+        self.assertEqual(self.values(), self.original)
 
     def test_profiles_never_reenable_disabled_motion(self):
         import json
